@@ -1,0 +1,6 @@
+.venv/
+.env
+Logs.txt
+games.json
+failed_to_fetch_list.txt
+__pycache__/
