@@ -1,4 +1,3 @@
-from asyncio import Event
 from collections.abc import Callable
 import io
 import json
@@ -12,14 +11,15 @@ from typing import Any, Final, List, TypedDict
 
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from RateLimiter import RateLimiter
 
 # CONSTANTS
-MAX_RESULT: Final[int] = 35_000  # CAN GO UP TO 50_000, but 35k games is plenty enough
+MAX_RESULT: Final[int] = 5  # CAN GO UP TO 50_000, but 35k games is plenty enough
 MAX_RETRIES: Final[int] = 3
-MIN_WORKERS: Final[
-    int] = 1  # Minimum of 1 worker threads, but it's gonna be based on the number of core on the user's machine
+MIN_WORKERS: Final[int] = 1  # Minimum of 1 worker threads, but it's gonna be based on the number of core on the user's machine
 MAX_REQ_PER_MINUTE: Final[int] = int(180 / 5)  # Limited to 200 req/5 minutes and 100 000k req a day
 
 
@@ -36,14 +36,13 @@ class SharedResources(TypedDict):
     game_queue: Queue[str]
     fetched_game_queue: Queue[Any]
     rate_limiter: RateLimiter
-    exit_event: LockedValue[Event]
-    exit_aggregate_event: LockedValue[Event]
+    exit_event: threading.Event
+    exit_aggregate_event: threading.Event
     failed_to_fetch_list: LockedValue[io.TextIOWrapper]
 
 
 def aggregate_details_task(shared_resources: SharedResources):
     """This thread is responsible for collecting the details of the games and writing it to a JSON file for permanent storage"""
-    exiting = False
     write_function: Callable
 
     # The first line shouldn't have a ',' at the front of the line.
@@ -60,75 +59,72 @@ def aggregate_details_task(shared_resources: SharedResources):
 
     write_function = write_first_time_in_file
 
-    with open("games.json", "w") as f:
+    with open("games.json", "w", buffering=1) as f:
         f.write("[")
         while True:
-            while not shared_resources.get("fetched_game_queue").empty():
+            try:
+                data = shared_resources["fetched_game_queue"].get(timeout=0.5)
+
                 # process and write games to JSON
-                write_function(f, json.dumps(shared_resources.get("fetched_game_queue").get()))
+                write_function(f, json.dumps(data))
+                shared_resources["fetched_game_queue"].task_done()
+            except queue.Empty:
+                if shared_resources["exit_aggregate_event"].is_set():
+                    f.write("]")
+                    logging.info(f"Aggregation Thread exiting")
 
-            # UPDATE EXITING VAR
-            with shared_resources.get("exit_aggregate_event").get("lock"):
-                exiting = shared_resources.get("exit_aggregate_event").get("value").is_set()
-
-            # THEN CHECK IF THERE'S WORK LEFT BEFORE EXITING
-            if exiting and shared_resources.get("fetched_game_queue").empty():
-                f.write("]")
-                logging.info(f"Aggregation Thread {threading.current_thread().ident} exiting")
-                return
+                    break
 
 
 def fetch_details_task(shared_resources: SharedResources):
     """This thread is responsible for fetching the details of a games with the id provided in the work queue"""
-    exiting = False
+
+    # Create a session with retries
+    session = requests.Session()
+    retries = Retry(total=3, backoff_factor=0.5)
+    session.mount("https://", HTTPAdapter(max_retries=retries))
+
     while True:
-        # CHECK IF QUEUE EMPTY
-        while not shared_resources.get("game_queue").empty():
-            appid = shared_resources.get("game_queue").get()
-            logging.info(f"Working on game: [{appid}]")
+        # try to get a game id from the queue
+        try:
+            appid = shared_resources["game_queue"].get(timeout=0.5)
+        # if empty, check if we should exit
+        except queue.Empty:
+            if shared_resources["exit_event"].is_set():
+                logging.info(f"Thread exiting")
+                break
+            continue
 
-            url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
+        # prepare the request data and acquire a token from the rate limiter
+        logging.info(f"Working on game: [{appid}]")
+        url = f"https://store.steampowered.com/api/appdetails?appids={appid}"
 
-            success = False
-            return_code = False
-            return_reason = ""
-            retry = 0
+        while not shared_resources["rate_limiter"].acquire():
+            time.sleep(1)
 
-            # FETCH DATA WITH MAX RETRY
-            while not success and retry < MAX_RETRIES:
-                # rate limit
-                while not shared_resources.get("rate_limiter").acquire():
-                    time.sleep(1)
+        try:
+            response = session.get(url, timeout=(3, 30))
 
-                response = requests.get(url)
-                return_code = response.status_code
-                if return_code != 200:
-                    retry = retry + 1
-                    return_reason = response.text
+            # if we fail, write it to a file to be handled later
+            if response.status_code != 200:
+                with shared_resources["failed_to_fetch_list"]["lock"]:
+                    shared_resources["failed_to_fetch_list"]["value"].write(f"{appid}, {response.status_code}" + "\n")
+                    logging.error(response.reason)
                     continue
 
-                success = True
-                shared_resources.get("fetched_game_queue").put(response.json())
 
-            # if reached max retry, give up and pass to the next
-            if not success:
-                with shared_resources.get("failed_to_fetch_list").get("lock"):
-                    shared_resources.get("failed_to_fetch_list").get("value").write(f"{appid}, {return_code}" + "\n")
-                logging.error(return_reason)
-
-        # UPDATE EXITING VAR
-        with shared_resources.get("exit_event").get("lock"):
-            exiting = shared_resources.get("exit_event").get("value").is_set()
-
-        # THEN CHECK IF THERE'S WORK LEFT BEFORE EXITING
-        if exiting and shared_resources.get("game_queue").empty():
-            logging.info(f"Thread {threading.current_thread().ident} exiting")
-            return
+            # send data to the queue
+            shared_resources["fetched_game_queue"].put(response.json().get(str(appid)))
+        except requests.RequestException as e:
+            logging.error(f"Failed to fetch game details for {appid}: {e}")
+        finally:
+            # mark the task as done
+            shared_resources["game_queue"].task_done()
 
 
 def main():
     """This thread is responsible for starting the other threads and to provide work for the other threads"""
-    failed_to_fetch_file = open("failed_to_fetch_list.txt", "w")
+    failed_to_fetch_file = open("failed_to_fetch_list.txt", "w", buffering=1)
 
     try:
         print("SteamScraper")
@@ -137,25 +133,27 @@ def main():
 
         key = os.getenv("KEY")
 
-        more_data = True
+        if key is None:
+            raise ValueError("No API key provided")
+
         last_id = None
         retry = 0
 
         threads: List[threading.Thread] = []
-        logging.basicConfig(filename="Logs.txt", level=logging.INFO)
-
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+            handlers=[
+                logging.FileHandler("Logs.txt"),
+                logging.StreamHandler(),
+            ],
+        )
         # SHARED VARS
         shared_resources: SharedResources = {
             "game_queue": queue.Queue(),
             "rate_limiter": RateLimiter(MAX_REQ_PER_MINUTE, MAX_REQ_PER_MINUTE / 60),
-            "exit_event": {
-                "value": Event(),
-                "lock": threading.Lock(),
-            },
-            "exit_aggregate_event": {
-                "value": Event(),
-                "lock": threading.Lock(),
-            },
+            "exit_event": threading.Event(),
+            "exit_aggregate_event": threading.Event(),
             "failed_to_fetch_list": {
                 "value": failed_to_fetch_file,
                 "lock": threading.Lock(),
@@ -164,13 +162,15 @@ def main():
         }
 
         # START WORKERS
-        for i in range(max(os.cpu_count() - 2, MIN_WORKERS)):
+        n_workers = max((os.cpu_count() or 2) - 2, MIN_WORKERS)
+
+        for i in range(n_workers):
             logging.info(f"Starting thread {i}")
-            thread = threading.Thread(target=fetch_details_task, daemon=True, args=[shared_resources])
+            thread = threading.Thread(target=fetch_details_task, daemon=True, args=[shared_resources], name=f"Thread-detail-fetcher-{i}")
             threads.append(thread)
             thread.start()
 
-        aggregate_thread = threading.Thread(target=aggregate_details_task, daemon=True, args=[shared_resources])
+        aggregate_thread = threading.Thread(target=aggregate_details_task, daemon=True, args=[shared_resources], name="Thread-aggregate-details")
         aggregate_thread.start()
 
         logging.info(f"Starting main scrape")
@@ -182,7 +182,7 @@ def main():
                 url = f"{url}&last_id={last_id}"
 
             # rate limit
-            while not shared_resources.get("rate_limiter").acquire():
+            while not shared_resources["rate_limiter"].acquire():
                 time.sleep(1)
 
             response = requests.get(url)
@@ -200,25 +200,25 @@ def main():
 
             # ENQUEUE ALL IDs
             for app in apps:
-                shared_resources.get("game_queue").put(app.get("appid"))
+                shared_resources["game_queue"].put(app.get("appid"))
 
         # FLAG THE WORKER THREADS TO EXIT WHEN DONE
         logging.info("Finished to fetch all games")
-        with shared_resources.get("exit_event").get("lock"):
-            shared_resources.get("exit_event").get("value").set()
+        shared_resources["exit_event"].set()
 
+        shared_resources["game_queue"].join()
         # STOP THREADS
-        if not shared_resources.get("game_queue").empty():
+        if not shared_resources["game_queue"].empty():
             logging.info("Processing remaining games. Please wait...")
 
         # JOIN THREADS TO CLEANLY STOP THEM
         for thread in threads:
             thread.join()
 
+        shared_resources["fetched_game_queue"].join()
         # STOP THE AGGREGATION THREAD
         logging.info("Stopping aggregate thread...")
-        with shared_resources.get("exit_aggregate_event").get("lock"):
-            shared_resources.get("exit_aggregate_event").get("value").set()
+        shared_resources["exit_aggregate_event"].set()
 
         aggregate_thread.join()
     except Exception as e:
